@@ -1,0 +1,12 @@
+{
+  "$schema": "https://opencode.ai",
+  "permission": {
+    "edit": "allow",
+    "bash": {
+      "cargo *": "allow",
+      "git add *": "allow",
+      "git commit *": "allow",
+      "git status": "allow"
+    }
+  }
+}
