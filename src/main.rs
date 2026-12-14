@@ -7,8 +7,6 @@ mod tia;
 
 use std::env;
 use std::path::PathBuf;
-use std::thread;
-use std::time::{Duration, Instant};
 
 use minifb::{Key, Scale, ScaleMode, Window, WindowOptions};
 
@@ -16,9 +14,6 @@ use audio::Audio;
 use cpu::Cpu6507;
 use memory::{tick_riot_timer, Bus, Memory};
 use tia::{Tia, CLOCKS_PER_SCANLINE, COLOR_CLOCKS_PER_CPU_CYCLE, SCANLINES_PER_FRAME, VISIBLE_HEIGHT, VISIBLE_WIDTH};
-
-/// NTSC frame duration (~59.94 Hz).
-const FRAME_DURATION: Duration = Duration::from_micros(16_639);
 
 /// Top-level Atari 2600 system. Owns all components.
 /// The Bus is constructed transiently for each CPU step to avoid borrow conflicts.
@@ -60,6 +55,7 @@ impl Atari2600 {
     /// Reset CPU/TIA/RIOT to power-on state and read reset vector.
     pub fn reset(&mut self) {
         self.tia.reset();
+        self.audio.reset();
         self.riot_timer = 0;
         self.riot_timer_interval = 1;
         self.riot_timer_counter = 0;
@@ -180,11 +176,11 @@ impl Atari2600 {
 
         // SWCHB: bit 0 = reset (active low), bit 1 = select (active low)
         let mut swchb: u8 = 0x0B; // default: color TV, no BW, no select, no reset
-        if window.is_key_down(Key::R) {
-            swchb &= !0x01;
+        if window.is_key_down(Key::F2) {
+            swchb &= !0x01; // Game Reset
         }
-        if window.is_key_down(Key::Enter) {
-            swchb &= !0x02;
+        if window.is_key_down(Key::F1) {
+            swchb &= !0x02; // Game Select
         }
         self.riot_swchb = swchb;
     }
@@ -223,14 +219,15 @@ fn main() {
         std::process::exit(1);
     }
 
+    // Native 160x192 NTSC framebuffer scaled 4x to a 640x768 window.
     let mut window = Window::new(
-        "Atari 2600 Emulator (Stage 1)",
+        "Atari 2600 Emulator",
         VISIBLE_WIDTH,
         VISIBLE_HEIGHT,
         WindowOptions {
-            scale: Scale::X1,
+            scale: Scale::X4,
             scale_mode: ScaleMode::AspectRatioStretch,
-            resize: true,
+            resize: false,
             ..WindowOptions::default()
         },
     )
@@ -239,7 +236,7 @@ fn main() {
         std::process::exit(1);
     });
 
-    // Limit update rate; we also sleep per-frame for ~60Hz pacing.
+    // Lock presentation to 60 FPS.
     window.set_target_fps(60);
 
     // Start audio output (optional; emulation continues if no device is available).
@@ -251,9 +248,7 @@ fn main() {
         CLOCKS_PER_SCANLINE / COLOR_CLOCKS_PER_CPU_CYCLE,
         SCANLINES_PER_FRAME,
         COLOR_CLOCKS_PER_CPU_CYCLE);
-    println!("Controls: Arrows=joystick, Space=fire, R=reset, Enter=select, Esc=quit");
-
-    let mut last_frame = Instant::now();
+    println!("Controls: Arrows=joystick, Space=fire, F1=select, F2=reset, Esc=quit");
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
         atari.update_input(&window);
@@ -265,17 +260,10 @@ fn main() {
         // - Each CPU instruction consumes N CPU cycles; we tick TIA 3*N times and RIOT/audio N times.
         atari.run_frame();
 
-        // Present the framebuffer (160x192, 32-bit ARGB).
+        // Present the framebuffer (160x192, 32-bit ARGB); minifb scales it 4x.
         if let Err(e) = window.update_with_buffer(&atari.tia.framebuffer, VISIBLE_WIDTH, VISIBLE_HEIGHT) {
             eprintln!("window update error: {}", e);
             break;
         }
-
-        // Simple frame pacing to ~60Hz.
-        let elapsed = last_frame.elapsed();
-        if elapsed < FRAME_DURATION {
-            thread::sleep(FRAME_DURATION - elapsed);
-        }
-        last_frame = Instant::now();
     }
 }
