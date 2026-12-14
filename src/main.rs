@@ -2,18 +2,24 @@
 
 mod audio;
 mod cpu;
+mod font;
 mod memory;
+mod menu;
 mod tia;
 
 use std::env;
 use std::path::PathBuf;
 
-use minifb::{Key, Scale, ScaleMode, Window, WindowOptions};
+use minifb::{Key, KeyRepeat, Scale, ScaleMode, Window, WindowOptions};
 
 use audio::Audio;
 use cpu::Cpu6507;
 use memory::{tick_riot_timer, Bus, Memory};
+use menu::{Menu, MenuAction};
 use tia::{Tia, CLOCKS_PER_SCANLINE, COLOR_CLOCKS_PER_CPU_CYCLE, SCANLINES_PER_FRAME, VISIBLE_HEIGHT, VISIBLE_WIDTH};
+
+/// Relative folder that is scanned recursively for cartridge images.
+const ROM_DIR: &str = "ROM/ROMS";
 
 /// SWCHA ($0280) is active-low: a pressed direction reads 0. Player 0 uses the
 /// high nibble (Stella Programmer's Guide section 5.3):
@@ -69,6 +75,7 @@ impl Atari2600 {
 
     /// Reset CPU/TIA/RIOT to power-on state and read reset vector.
     pub fn reset(&mut self) {
+        self.memory.reset();
         self.tia.reset();
         self.audio.reset();
         self.riot_timer = 0;
@@ -88,6 +95,13 @@ impl Atari2600 {
             riot_swchb: &mut self.riot_swchb,
         };
         self.cpu.reset(&mut bus);
+    }
+
+    /// Power-cycle the console when returning from a game to the launcher.
+    /// RAM, cartridge bank, CPU, TIA and audio state are all returned to their
+    /// power-on values; the cartridge image itself stays loaded harmlessly.
+    pub fn power_cycle(&mut self) {
+        self.reset();
     }
 
     /// Run one CPU instruction and advance TIA/RIOT by the corresponding color clocks.
@@ -212,38 +226,90 @@ impl Default for Atari2600 {
     }
 }
 
-fn parse_rom_path() -> Result<PathBuf, String> {
+fn parse_rom_path() -> Option<PathBuf> {
     // args_os() accepts paths that are not valid Unicode; env::args() would
     // panic on such an argument before we can report a clean ROM load error.
-    let mut args = env::args_os().skip(1);
-    match args.next() {
-        Some(path) => Ok(PathBuf::from(path)),
-        None => Err(
-            "usage: cargo run --release -- <rom.bin>\n\
-             Example: cargo run --release -- roms/pitfall.bin"
-                .to_string(),
-        ),
+    env::args_os().skip(1).next().map(PathBuf::from)
+}
+
+/// Find `ROM/ROMS` relative to the working directory, falling back to the
+/// executable's directory (useful when launching target/release/atari-emu.exe
+/// directly from another working directory).
+fn locate_rom_dir() -> PathBuf {
+    let relative = PathBuf::from(ROM_DIR);
+    if relative.is_dir() {
+        return relative;
     }
+
+    if let Ok(exe) = env::current_exe() {
+        let mut dir = exe.parent();
+        for _ in 0..4 {
+            let Some(current) = dir else {
+                break;
+            };
+            let candidate = current.join(ROM_DIR);
+            if candidate.is_dir() {
+                return candidate;
+            }
+            dir = current.parent();
+        }
+    }
+
+    relative
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Menu,
+    Game,
 }
 
 fn main() {
-    let rom_path = match parse_rom_path() {
-        Ok(p) => p,
-        Err(msg) => {
-            eprintln!("{}", msg);
-            std::process::exit(1);
-        }
-    };
-
+    let cli_rom = parse_rom_path();
+    let rom_dir = locate_rom_dir();
+    let mut menu = Menu::new(&rom_dir);
     let mut atari = Atari2600::new();
-    if let Err(e) = atari.load_rom(&rom_path) {
-        eprintln!("ROM load error: {}", e);
-        std::process::exit(1);
+    let mut screen = Screen::Menu;
+    let mut window_title = "Atari 2600 Console".to_string();
+
+    // A CLI argument bypasses the launcher but keeps the menu as the return
+    // destination when the game is exited with ESC/F10.
+    if let Some(path) = cli_rom {
+        match atari.load_rom(&path) {
+            Ok(()) => {
+                let title = menu
+                    .roms
+                    .iter()
+                    .find(|rom| rom.path == path)
+                    .map(|rom| rom.title.clone())
+                    .unwrap_or_else(|| {
+                        path.file_stem()
+                            .and_then(|stem| stem.to_str())
+                            .map(menu::clean_title)
+                            .unwrap_or_else(|| "Game".to_string())
+                    });
+                window_title = format!("Atari 2600 - {}", title);
+                screen = Screen::Game;
+                println!("Direct start: {}", path.display());
+            }
+            Err(e) => {
+                eprintln!("ROM load error: {}", e);
+                std::process::exit(1);
+            }
+        }
+    } else {
+        println!("Atari 2600 Console");
+        println!(
+            "ROM folder: {} ({} games found)",
+            rom_dir.display(),
+            menu.roms.len()
+        );
+        println!("Controls: Arrows=select, Enter/Space=start, Esc=quit");
     }
 
-    // Native 160x192 NTSC framebuffer scaled 4x to a 640x768 window.
+    // Native 160x192 framebuffer scaled 4x to a 640x768 window.
     let mut window = Window::new(
-        "Atari 2600 Emulator",
+        &window_title,
         VISIBLE_WIDTH,
         VISIBLE_HEIGHT,
         WindowOptions {
@@ -264,28 +330,107 @@ fn main() {
     // Start audio output (optional; emulation continues if no device is available).
     let _audio_stream = atari.audio.start_output_stream();
 
-    println!("Atari 2600 emulator started.");
-    println!("ROM: {}", rom_path.display());
-    println!("Timing: {} CPU cycles/scanline, {} scanlines/frame, {} TIA clocks/CPU cycle",
+    println!(
+        "Timing: {} CPU cycles/scanline, {} scanlines/frame, {} TIA clocks/CPU cycle",
         CLOCKS_PER_SCANLINE / COLOR_CLOCKS_PER_CPU_CYCLE,
         SCANLINES_PER_FRAME,
-        COLOR_CLOCKS_PER_CPU_CYCLE);
-    println!("Controls: Arrows=joystick, Space=fire, F1=select, F2=reset, Esc=quit");
+        COLOR_CLOCKS_PER_CPU_CYCLE
+    );
+    println!(
+        "In-game controls: Arrows=joystick, Space=fire, F1=select, F2=reset, Esc/F10=back to menu"
+    );
 
-    while window.is_open() && !window.is_key_down(Key::Escape) {
-        atari.update_input(&window);
+    // After leaving a game with ESC/F10, ignore the menu input for one frame
+    // so the still-held key cannot immediately quit the whole console.
+    let mut suppress_menu_input = false;
 
-        // Master clock synchronization:
-        // - CPU runs at ~1.193182 MHz (MOS 6507)
-        // - TIA runs at ~3.579545 MHz (3x CPU)
-        // - 228 TIA color clocks per scanline, 262 scanlines per NTSC frame
-        // - Each CPU instruction consumes N CPU cycles; we tick TIA 3*N times and RIOT/audio N times.
-        atari.run_frame();
-
-        // Present the framebuffer (160x192, 32-bit ARGB); minifb scales it 4x.
-        if let Err(e) = window.update_with_buffer(&atari.tia.framebuffer, VISIBLE_WIDTH, VISIBLE_HEIGHT) {
-            eprintln!("window update error: {}", e);
+    loop {
+        if !window.is_open() {
             break;
+        }
+
+        match screen {
+            Screen::Menu => {
+                let action = if suppress_menu_input {
+                    suppress_menu_input = false;
+                    MenuAction::None
+                } else {
+                    menu.handle_input(&window)
+                };
+
+                let mut quit = false;
+                match action {
+                    MenuAction::Quit => quit = true,
+                    MenuAction::Start => {
+                        if let Some(rom) = menu.selected_rom() {
+                            let path = rom.path.clone();
+                            let title = rom.title.clone();
+                            match atari.load_rom(&path) {
+                                Ok(()) => {
+                                    println!("Starting: {}", path.display());
+                                    window_title = format!("Atari 2600 - {}", title);
+                                    window.set_title(&window_title);
+                                    screen = Screen::Game;
+                                }
+                                Err(e) => {
+                                    eprintln!("ROM load error: {}", e);
+                                    menu.set_status(&format!("FEHLER: {}", e));
+                                }
+                            }
+                        }
+                    }
+                    MenuAction::None => {}
+                }
+
+                if quit {
+                    break;
+                }
+
+                if screen == Screen::Menu {
+                    menu.render(&mut atari.tia.framebuffer);
+                    if let Err(e) = window.update_with_buffer(
+                        &atari.tia.framebuffer,
+                        VISIBLE_WIDTH,
+                        VISIBLE_HEIGHT,
+                    ) {
+                        eprintln!("window update error: {}", e);
+                        break;
+                    }
+                }
+            }
+            Screen::Game => {
+                atari.update_input(&window);
+
+                // Master clock synchronization:
+                // - CPU runs at ~1.193182 MHz (MOS 6507)
+                // - TIA runs at ~3.579545 MHz (3x CPU)
+                // - 228 TIA color clocks per scanline, 262 scanlines per NTSC frame
+                // - Each CPU instruction consumes N CPU cycles; we tick TIA 3*N times
+                //   and RIOT/audio N times.
+                atari.run_frame();
+
+                // Present the framebuffer (160x192, 32-bit ARGB); minifb scales it 4x.
+                if let Err(e) = window.update_with_buffer(
+                    &atari.tia.framebuffer,
+                    VISIBLE_WIDTH,
+                    VISIBLE_HEIGHT,
+                ) {
+                    eprintln!("window update error: {}", e);
+                    break;
+                }
+
+                let back_to_menu = window.is_key_pressed(Key::Escape, KeyRepeat::No)
+                    || window.is_key_pressed(Key::F10, KeyRepeat::No);
+                if back_to_menu {
+                    atari.power_cycle();
+                    menu.reload(&rom_dir);
+                    menu.set_status("SPIEL BEENDET");
+                    window_title = "Atari 2600 Console".to_string();
+                    window.set_title(&window_title);
+                    screen = Screen::Menu;
+                    suppress_menu_input = true;
+                }
+            }
         }
     }
 }

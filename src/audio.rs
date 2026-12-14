@@ -239,6 +239,10 @@ impl Audio {
         self.sample_accum = 0.0;
         self.dc_in_prev = 0.0;
         self.dc_out_prev = 0.0;
+        // Drop any queued samples so returning to the launcher is silent.
+        if let Ok(mut buffer) = self.buffer.lock() {
+            buffer.samples.clear();
+        }
     }
 
     /// Handle a write to an audio-related TIA register ($15-$1A).

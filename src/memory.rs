@@ -4,9 +4,25 @@ use std::path::Path;
 /// 128 bytes of RIOT RAM (mirrored in the $0080-$00FF page).
 pub const RAM_SIZE: usize = 128;
 
-/// ROM sizes supported by the base cartridge (2K / 4K, mirrored as needed).
+/// ROM sizes supported by the cartridge mapper.
 pub const ROM_2K: usize = 2048;
 pub const ROM_4K: usize = 4096;
+pub const ROM_8K: usize = 8192;
+pub const ROM_16K: usize = 16384;
+pub const ROM_32K: usize = 32768;
+
+/// Bank-switching schemes selected from the cartridge size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BankMapper {
+    /// Plain 2K / 4K ROM, no switching.
+    None,
+    /// 8K Atari F8: hotspots $1FF8-$1FF9 select one of two 4K banks.
+    F8,
+    /// 16K Atari F6: hotspots $1FF6-$1FF9 select one of four 4K banks.
+    F6,
+    /// 32K Atari F4: hotspots $1FF4-$1FFB select one of eight 4K banks.
+    F4,
+}
 
 /// Owns all addressable storage: RIOT RAM and cartridge ROM.
 /// The 6507 and TIA never own this; they access it through `Bus`.
@@ -14,6 +30,8 @@ pub const ROM_4K: usize = 4096;
 pub struct Memory {
     ram: [u8; RAM_SIZE],
     rom: Vec<u8>,
+    mapper: BankMapper,
+    bank: usize,
 }
 
 impl Memory {
@@ -21,31 +39,93 @@ impl Memory {
         Self {
             ram: [0; RAM_SIZE],
             rom: vec![0; ROM_4K],
+            mapper: BankMapper::None,
+            bank: 0,
         }
     }
 
-    /// Load a 2K or 4K ROM image from disk. 2K images are mirrored to 4K.
+    /// Load a ROM image from disk.
+    ///
+    /// Supported sizes and mappers:
+    /// - 2K: mirrored to 4K, no switching
+    /// - 4K: plain ROM, no switching
+    /// - 8K: Atari F8 bank switching
+    /// - 16K: Atari F6 bank switching
+    /// - 32K: Atari F4 bank switching
     pub fn load_rom<P: AsRef<Path>>(&mut self, path: P) -> Result<(), String> {
         let data = fs::read(path.as_ref())
             .map_err(|e| format!("failed to read ROM '{}': {}", path.as_ref().display(), e))?;
-        match data.len() {
+
+        let (rom, mapper) = match data.len() {
             ROM_2K => {
                 let mut rom = vec![0u8; ROM_4K];
                 rom[..ROM_2K].copy_from_slice(&data);
                 rom[ROM_2K..].copy_from_slice(&data);
-                self.rom = rom;
+                (rom, BankMapper::None)
             }
-            ROM_4K => {
-                self.rom = data;
-            }
+            ROM_4K => (data, BankMapper::None),
+            ROM_8K => (data, BankMapper::F8),
+            ROM_16K => (data, BankMapper::F6),
+            ROM_32K => (data, BankMapper::F4),
             n => {
                 return Err(format!(
-                    "unsupported ROM size: {} bytes (expected 2048 or 4096)",
+                    "unsupported ROM size: {} bytes (expected 2048, 4096, 8192, 16384 or 32768)",
                     n
                 ));
             }
-        }
+        };
+
+        self.rom = rom;
+        self.mapper = mapper;
+        self.bank = self.reset_bank();
+        self.ram.fill(0);
         Ok(())
+    }
+
+    /// Reset RAM and the selected cartridge bank.
+    pub fn reset(&mut self) {
+        self.ram.fill(0);
+        self.bank = self.reset_bank();
+    }
+
+    /// Power-on bank for the detected mapper.
+    ///
+    /// Standard F8 cartridges use the last (upper) bank as their reset bank;
+    /// F6 and F4 cartridges start in bank 0.
+    fn reset_bank(&self) -> usize {
+        match self.mapper {
+            BankMapper::F8 => 1,
+            BankMapper::None | BankMapper::F6 | BankMapper::F4 => 0,
+        }
+    }
+
+    /// Return the bank selected by an access to `addr`, if it is a hotspot.
+    fn hotspot_bank(&self, addr: u16) -> Option<usize> {
+        match self.mapper {
+            BankMapper::None => None,
+            BankMapper::F8 => match addr {
+                0x1FF8 => Some(0),
+                0x1FF9 => Some(1),
+                _ => None,
+            },
+            BankMapper::F6 => match addr {
+                0x1FF6..=0x1FF9 => Some((addr - 0x1FF6) as usize),
+                _ => None,
+            },
+            BankMapper::F4 => match addr {
+                0x1FF4..=0x1FFB => Some((addr - 0x1FF4) as usize),
+                _ => None,
+            },
+        }
+    }
+
+    /// Apply a cartridge access that may hit a bank-switch hotspot.
+    /// Both reads and writes trigger the latch on real Atari mappers.
+    pub fn write_rom(&mut self, addr: u16, _val: u8) {
+        let addr = addr & 0x1FFF;
+        if let Some(bank) = self.hotspot_bank(addr) {
+            self.bank = bank;
+        }
     }
 
     /// Read a byte from RIOT RAM. Address is masked to 7 bits (128-byte mirror).
@@ -60,14 +140,27 @@ impl Memory {
         self.ram[(addr as usize) & 0x7F] = val;
     }
 
-    /// Read a byte from cartridge ROM. Address is masked to the ROM size.
+    /// Read a byte from cartridge ROM, applying bank-switch hotspots first.
     #[inline]
-    pub fn read_rom(&self, addr: u16) -> u8 {
+    pub fn read_rom(&mut self, addr: u16) -> u8 {
         if self.rom.is_empty() {
             return 0xFF;
         }
+
+        let addr = addr & 0x1FFF;
+        if let Some(bank) = self.hotspot_bank(addr) {
+            self.bank = bank;
+        }
+
+        let offset = match self.mapper {
+            BankMapper::None => (addr & 0x0FFF) as usize,
+            BankMapper::F8 | BankMapper::F6 | BankMapper::F4 => {
+                self.bank * ROM_4K + (addr & 0x0FFF) as usize
+            }
+        };
+
         let mask = self.rom.len() - 1;
-        self.rom[(addr as usize) & mask]
+        self.rom[offset & mask]
     }
 
     pub fn rom_len(&self) -> usize {
@@ -131,7 +224,8 @@ impl<'a> Bus<'a> {
     pub fn write(&mut self, addr: u16, val: u8) {
         let addr = addr & 0x1FFF;
         if addr & 0x1000 != 0 {
-            // Cartridge space: writes are ignored for plain ROM (no bank switching yet).
+            // Cartridge space: writes still hit bank-switch hotspots on F8/F6/F4.
+            self.memory.write_rom(addr, val);
             return;
         }
         if addr & 0x0080 == 0 {
