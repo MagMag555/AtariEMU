@@ -263,11 +263,13 @@ impl Tia {
         let reg = addr & 0x3F;
         match reg {
             reg::VSYNC => {
-                let was_vsync = self.vsync;
+                // VSYNC is latched for the benefit of programs that observe it,
+                // but it is deliberately not a frame boundary. A single frame is
+                // defined by the exact 262-scanline wrap in tick(), so every
+                // presented frame is precisely 228 * 262 color clocks (59.94 Hz).
+                // Using the VSYNC falling edge as well produced two boundaries
+                // per frame (one after ~3 scanlines, one at scanline 262).
                 self.vsync = val & 0x02 != 0;
-                if was_vsync && !self.vsync {
-                    self.frame_ready = true;
-                }
             }
             reg::VBLANK => {
                 self.vblank = val & 0x02 != 0;

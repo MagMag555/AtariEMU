@@ -45,7 +45,10 @@ impl AudioBuffer {
 
     /// Drain interleaved frames for a device with `channels` channels.
     pub fn drain_interleaved(&mut self, out: &mut [f32], channels: usize) {
-        debug_assert!(channels > 0);
+        if channels == 0 {
+            out.fill(0.0);
+            return;
+        }
         let frames = out.len() / channels;
         let n = frames.min(self.samples.len());
         for i in 0..n {
@@ -371,6 +374,11 @@ impl Audio {
         }
 
         let channels = config.channels as usize;
+        if channels == 0 {
+            // A device reporting zero channels cannot carry audio frames; all
+            // output callbacks below divide by the channel count.
+            return None;
+        }
         let buffer = self.shared_buffer();
         let err_fn = |err| eprintln!("audio stream error: {}", err);
 

@@ -15,6 +15,21 @@ use cpu::Cpu6507;
 use memory::{tick_riot_timer, Bus, Memory};
 use tia::{Tia, CLOCKS_PER_SCANLINE, COLOR_CLOCKS_PER_CPU_CYCLE, SCANLINES_PER_FRAME, VISIBLE_HEIGHT, VISIBLE_WIDTH};
 
+/// SWCHA ($0280) is active-low: a pressed direction reads 0. Player 0 uses the
+/// high nibble (Stella Programmer's Guide section 5.3):
+/// D7 = right, D6 = left, D5 = down, D4 = up.
+const SWCHA_DEFAULT: u8 = 0xFF;
+const SWCHA_P0_UP: u8 = 0x10;
+const SWCHA_P0_DOWN: u8 = 0x20;
+const SWCHA_P0_LEFT: u8 = 0x40;
+const SWCHA_P0_RIGHT: u8 = 0x80;
+
+/// SWCHB ($0282) is active-low for RESET (bit 0) and SELECT (bit 1).
+/// Bit 3 is the TV-type switch (1 = color, 0 = B/W); bits 6/7 are the
+/// difficulty switches (1 = pro, 0 = amateur). The power-on value selects
+/// color with neither button pressed and both difficulties at amateur.
+const SWCHB_DEFAULT: u8 = 0x0B;
+
 /// Top-level Atari 2600 system. Owns all components.
 /// The Bus is constructed transiently for each CPU step to avoid borrow conflicts.
 pub struct Atari2600 {
@@ -40,8 +55,8 @@ impl Atari2600 {
             riot_timer: 0,
             riot_timer_interval: 1,
             riot_timer_counter: 0,
-            riot_swcha: 0xFF,
-            riot_swchb: 0x0B, // color, no reset/select pressed, etc.
+            riot_swcha: SWCHA_DEFAULT,
+            riot_swchb: SWCHB_DEFAULT,
         }
     }
 
@@ -59,8 +74,8 @@ impl Atari2600 {
         self.riot_timer = 0;
         self.riot_timer_interval = 1;
         self.riot_timer_counter = 0;
-        self.riot_swcha = 0xFF;
-        self.riot_swchb = 0x0B;
+        self.riot_swcha = SWCHA_DEFAULT;
+        self.riot_swchb = SWCHB_DEFAULT;
 
         let mut bus = Bus {
             memory: &mut self.memory,
@@ -102,6 +117,10 @@ impl Atari2600 {
                     break;
                 }
             }
+            // WSYNC stalls consume real CPU cycles even though no instruction
+            // is issued; keep the public cycle counter in sync with the TIA,
+            // RIOT timer and audio clocks advanced above.
+            self.cpu.cycles = self.cpu.cycles.saturating_add(cpu_cycles as u64);
             return cpu_cycles.max(1);
         }
 
@@ -155,32 +174,33 @@ impl Atari2600 {
 
     /// Update input state from minifb window keys.
     pub fn update_input(&mut self, window: &Window) {
-        // SWCHA bits (active low): bit 4=up,5=down,6=left,7=right for P0; 0-3 for P1
-        let mut swcha: u8 = 0xFF;
+        // SWCHA bits (active low): P0 is the high nibble —
+        // bit 7 = right, bit 6 = left, bit 5 = down, bit 4 = up.
+        let mut swcha: u8 = SWCHA_DEFAULT;
         if window.is_key_down(Key::Up) {
-            swcha &= !0x10;
+            swcha &= !SWCHA_P0_UP;
         }
         if window.is_key_down(Key::Down) {
-            swcha &= !0x20;
+            swcha &= !SWCHA_P0_DOWN;
         }
         if window.is_key_down(Key::Left) {
-            swcha &= !0x40;
+            swcha &= !SWCHA_P0_LEFT;
         }
         if window.is_key_down(Key::Right) {
-            swcha &= !0x80;
+            swcha &= !SWCHA_P0_RIGHT;
         }
         self.riot_swcha = swcha;
 
         // INPT4 (P0 fire button): bit 7, active low when pressed
         self.tia.inpt4 = if window.is_key_down(Key::Space) { 0x00 } else { 0x80 };
 
-        // SWCHB: bit 0 = reset (active low), bit 1 = select (active low)
-        let mut swchb: u8 = 0x0B; // default: color TV, no BW, no select, no reset
+        // SWCHB (active low): bit 0 = Game Reset, bit 1 = Game Select.
+        let mut swchb: u8 = SWCHB_DEFAULT;
         if window.is_key_down(Key::F2) {
-            swchb &= !0x01; // Game Reset
+            swchb &= !0x01;
         }
         if window.is_key_down(Key::F1) {
-            swchb &= !0x02; // Game Select
+            swchb &= !0x02;
         }
         self.riot_swchb = swchb;
     }
@@ -193,7 +213,9 @@ impl Default for Atari2600 {
 }
 
 fn parse_rom_path() -> Result<PathBuf, String> {
-    let mut args = env::args().skip(1);
+    // args_os() accepts paths that are not valid Unicode; env::args() would
+    // panic on such an argument before we can report a clean ROM load error.
+    let mut args = env::args_os().skip(1);
     match args.next() {
         Some(path) => Ok(PathBuf::from(path)),
         None => Err(
@@ -265,5 +287,83 @@ fn main() {
             eprintln!("window update error: {}", e);
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ntsc_timing_is_exactly_228_by_262() {
+        assert_eq!(CLOCKS_PER_SCANLINE, 228);
+        assert_eq!(SCANLINES_PER_FRAME, 262);
+        assert_eq!(COLOR_CLOCKS_PER_CPU_CYCLE, 3);
+        let frame_clocks = CLOCKS_PER_SCANLINE as u64 * SCANLINES_PER_FRAME as u64;
+        assert_eq!(frame_clocks, 59_736);
+        let hz = tia::TIA_CLOCK_HZ as f64 / frame_clocks as f64;
+        // 3,579,545 / 59,736 = 59.9227 Hz (the true NTSC field rate).
+        assert!((hz - 59.92).abs() < 0.02, "unexpected refresh rate: {hz}");
+    }
+
+    #[test]
+    fn wsync_halts_until_the_next_scanline() {
+        let mut t = Tia::new();
+        t.color_clock = CLOCKS_PER_SCANLINE - 2;
+        t.write(tia::reg::WSYNC, 0);
+        assert!(t.cpu_halted());
+        let mut ticks = 0;
+        while t.cpu_halted() && ticks < 16 {
+            t.tick();
+            ticks += 1;
+        }
+        assert_eq!(ticks, 2);
+        assert_eq!(t.color_clock, 0);
+        assert_eq!(t.scanline, 1);
+        assert!(!t.cpu_halted());
+    }
+
+    #[test]
+    fn riot_ports_are_active_low() {
+        let mut mem = Memory::new();
+        let mut t = Tia::new();
+        let mut a = Audio::new();
+        let mut timer = 0u8;
+        let mut interval = 1u16;
+        let mut counter = 0u16;
+        let mut swcha = SWCHA_DEFAULT;
+        let mut swchb = SWCHB_DEFAULT;
+        {
+            let mut bus = Bus {
+                memory: &mut mem,
+                tia: &mut t,
+                audio: &mut a,
+                riot_swcha: &mut swcha,
+                riot_swchb: &mut swchb,
+                riot_timer: &mut timer,
+                riot_timer_interval: &mut interval,
+                riot_timer_counter: &mut counter,
+            };
+            // Released buttons/directions read 1; color switch is selected.
+            assert_eq!(bus.read(0x0280), SWCHA_DEFAULT);
+            assert_eq!(bus.read(0x0282), SWCHB_DEFAULT);
+            assert_ne!(bus.read(0x0282) & 0x08, 0);
+
+            // Pressing Up (P0) drives bit 4 low; RESET drives bit 0 low.
+            *bus.riot_swcha &= !SWCHA_P0_UP;
+            *bus.riot_swchb &= !0x01;
+            assert_eq!(bus.read(0x0280) & SWCHA_P0_UP, 0);
+            assert_eq!(bus.read(0x0282) & 0x01, 0);
+        }
+    }
+
+    #[test]
+    fn malformed_rom_is_rejected_without_panicking() {
+        let path = std::env::temp_dir().join(format!("atari_emu_bad_{}.bin", std::process::id()));
+        std::fs::write(&path, [0u8; 7]).unwrap();
+        let mut mem = Memory::new();
+        assert!(mem.load_rom(&path).is_err());
+        assert_eq!(mem.rom_len(), 4096);
+        let _ = std::fs::remove_file(&path);
     }
 }

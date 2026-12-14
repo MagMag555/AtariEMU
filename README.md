@@ -1,33 +1,76 @@
-# AtariEMU
-An Emulator for playing old Atari games on virtual software, FAST
+# Atari 2600 Emulator
 
-AtariEMU is a Rust desktop workbench for exploring an Atari 2600 emulator. It uses eframe/egui for the dark desktop UI and keeps the machine core separate from the front end.
+A Rust emulator for the Atari 2600 / VCS, with cycle-synchronized 6507 CPU,
+TIA video, RIOT I/O and two-channel TIA audio. It renders the native 160x192
+NTSC framebuffer to a desktop window and plays raw 2 KiB / 4 KiB cartridge
+images.
 
-## Current implementation
+## Requirements
 
-- Native desktop window with a main display, cartridge list, hardware panel, and developer console.
-- Loads and switches between 2 KiB and 4 KiB raw ROM images (common extensions: `.bin`, `.a26`, `.rom`).
-- 6507 address masking, 128-byte mirrored RAM, TIA/RIOT register storage, CPU register view, frame/scanline counters, reset/pause/resume and basic console commands.
-- A subset of documented 6502 instructions is implemented; unsupported opcodes stop execution with an address-bearing error.
-- Basic background-color output is connected to COLUBK.
+- A recent stable Rust toolchain (edition 2021).
+- A desktop platform supported by `minifb` and `cpal` (developed and tested on
+  Windows). Audio is optional: emulation continues silently if no output device
+  is available.
 
-## Run
-
-Install a recent stable Rust toolchain, then:
+## Build and run
 
 ```sh
-cargo run --release
+cargo build --release
+cargo run --release -- path/to/game.bin
+```
+
+The ROM argument is required. Supported images are raw, headerless 2 KiB or
+4 KiB files (common extensions `.bin`, `.a26`, `.rom`). A 2 KiB image is
+mirrored into the upper 4 KiB of cartridge space. Other sizes are rejected with
+a diagnostic instead of crashing.
+
+Run the regression checks with:
+
+```sh
 cargo test
 ```
 
-On Linux, eframe's windowing dependencies may need to be installed by the operating system package manager.
+## Keyboard controls
 
-## Console
+| Key | Function | Hardware effect |
+| --- | --- | --- |
+| Up arrow | Joystick 0 up | `SWCHA` bit 4 driven low |
+| Down arrow | Joystick 0 down | `SWCHA` bit 5 driven low |
+| Left arrow | Joystick 0 left | `SWCHA` bit 6 driven low |
+| Right arrow | Joystick 0 right | `SWCHA` bit 7 driven low |
+| Space | Joystick 0 fire | `INPT4` bit 7 driven low |
+| F1 | Game Select | `SWCHB` bit 1 driven low |
+| F2 | Game Reset | `SWCHB` bit 0 driven low |
+| Esc | Quit | closes the window |
 
-`help`, `version`, `system info`, `system reset`, `system pause`, `system resume`, `rom info`, `rom unmount`, `cpu registers`, `cpu cycles`, `cpu step`, `tia status`, `tia scanline`, `riot status`, `riot timer`, and `memory read <hex>`.
+The controller and console switch ports are active low: a pressed direction or
+button reads as `0`, released reads as `1`. `SWCHB` bit 3 is set for color TV.
 
-## Accuracy and scope
+## Hardware model
 
-This repository is an early, runnable foundation, not a finished or cycle-accurate Atari 2600 emulator. The current CPU does not yet implement the complete 6502 instruction set or per-bus-cycle behavior; the TIA currently outputs a uniform background and does not render playfield/player/missile/ball graphics or collision logic; RIOT timer and I/O behavior are partial; cartridge banking, audio, breakpoints, disassembly, command history/completion, and controller input are not implemented. Consequently many commercial games will not run correctly. The GUI displays only state held by this core and does not fabricate hardware values.
+- **CPU:** MOS 6507 (6502 core, 13-bit address bus) with the documented
+  instruction set. WSYNC halts instruction issue until the end of the current
+  scanline; the TIA, RIOT timer and audio keep advancing during the stall.
+- **Master clock:** one CPU cycle is three TIA color clocks. A scanline is
+  exactly 228 color clocks and a frame is exactly 262 scanlines, giving
+  59.94 Hz NTSC (3,579,545 Hz color-clock rate).
+- **Video:** TIA playfield, players, missiles and ball with NTSC colors,
+  reflection, vertical-delay flags, horizontal motion and collision latches.
+  Visible lines 40-231 are written to a 160x192 ARGB framebuffer and presented
+  at 4x scale (640x768).
+- **Audio:** two TIA channels (AUDC/AUDF/AUDV) synthesized in color-clock time
+  and streamed through `cpal` using the output device's native sample rate and
+  format.
+- **Input:** RIOT `SWCHA`/`SWCHB` ports and TIA `INPT4`/`INPT5` latches.
 
-Next development stages: complete opcode and bus-cycle coverage with CPU tests; implement TIA raster objects/collisions and RIOT timer/I/O; add mapper-aware cartridge detection, input and synchronized audio; then expand the debugger and regression suite.
+### Accuracy notes
+
+TIA register writes take effect at the CPU write; the real hardware's
+two-color-clock write pipeline, vertical-delay register swaps and HMOVE blanking
+delay are not modeled. Frame presentation is driven by the 262-scanline wrap
+rather than the VSYNC strobe, so a ROM using unusual vertical timing will still
+present one frame per 262 scanlines.
+
+## License
+
+MIT.

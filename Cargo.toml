@@ -1,6 +1,6 @@
 [package]
 name = "atari-emu"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "A production-grade Atari 2600 (VCS) emulator"
 license = "MIT"
