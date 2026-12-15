@@ -374,7 +374,7 @@ fn main() {
                                 }
                                 Err(e) => {
                                     eprintln!("ROM load error: {}", e);
-                                    menu.set_status(&format!("FEHLER: {}", e));
+                                    menu.set_status(&format!("ERROR: {}", e));
                                 }
                             }
                         }
@@ -424,7 +424,7 @@ fn main() {
                 if back_to_menu {
                     atari.power_cycle();
                     menu.reload(&rom_dir);
-                    menu.set_status("SPIEL BEENDET");
+                    menu.set_status("GAME ENDED");
                     window_title = "Atari 2600 Console".to_string();
                     window.set_title(&window_title);
                     screen = Screen::Menu;

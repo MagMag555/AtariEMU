@@ -154,8 +154,13 @@ pub struct Tia {
     // Frame readiness flag for the front-end
     pub frame_ready: bool,
 
-    // Reset strobes (apply at the next horizontal blank)
-    pub reset_pending: [bool; 5], // 0=P0, 1=P1, 2=M0, 3=M1, 4=BL
+    // Reset strobes (apply at the next horizontal blank).
+    // Each entry holds the reset position written to the RESP/RESM/RESBL
+    // register (0=P0, 1=P1, 2=M0, 3=M1, 4=BL).
+    pub reset_pending: [Option<u8>; 5], // 0=P0, 1=P1, 2=M0, 3=M1, 4=BL
+    // Missiles whose horizontal position is locked to their player's
+    // center (RESMP0/RESMP1 bit 1).
+    missile_locked: [bool; 2],
 }
 
 impl Tia {
@@ -210,7 +215,8 @@ impl Tia {
             inpt4: 0x80,
             inpt5: 0x80,
             frame_ready: false,
-            reset_pending: [false; 5],
+            reset_pending: [None; 5],
+            missile_locked: [false; 2],
         }
     }
 
@@ -255,7 +261,8 @@ impl Tia {
         self.missile_y = [0, 0];
         self.ball_y = 0;
         self.clear_collisions();
-        self.reset_pending = [false; 5];
+        self.reset_pending = [None; 5];
+        self.missile_locked = [false; 2];
     }
 
     /// Write a TIA register (addr is masked to low 6 bits by caller/bus).
@@ -306,25 +313,41 @@ impl Tia {
             reg::VDELP1 => self.vdelp1 = val & 0x01 != 0,
             reg::VDELBL => self.vdelbl = val & 0x01 != 0,
             reg::RESMP0 => {
-                self.reset_pending[2] = val & 0x02 != 0;
+                // Writing bit 1 set locks missile 0 to its player's
+                // horizontal position.
+                self.missile_locked[0] = val & 0x02 != 0;
             }
             reg::RESMP1 => {
-                self.reset_pending[3] = val & 0x02 != 0;
+                // Writing bit 1 set locks missile 1 to its player's
+                // horizontal position.
+                self.missile_locked[1] = val & 0x02 != 0;
             }
             reg::RESP0 => {
-                self.reset_pending[0] = true;
+                // Reset position register: the written value is the
+                // player's reset position.
+                self.reset_pending[0] = Some(val);
             }
             reg::RESP1 => {
-                self.reset_pending[1] = true;
+                self.reset_pending[1] = Some(val);
             }
             reg::RESM0 => {
-                self.reset_pending[2] = true;
+                if self.missile_locked[0] {
+                    // The missile follows its player; no independent
+                    // reset position.
+                    self.reset_pending[2] = None;
+                } else {
+                    self.reset_pending[2] = Some(val);
+                }
             }
             reg::RESM1 => {
-                self.reset_pending[3] = true;
+                if self.missile_locked[1] {
+                    self.reset_pending[3] = None;
+                } else {
+                    self.reset_pending[3] = Some(val);
+                }
             }
             reg::RESBL => {
-                self.reset_pending[4] = true;
+                self.reset_pending[4] = Some(val);
             }
             reg::HMOVE => {
                 // Apply horizontal motion registers to object positions.
@@ -406,15 +429,24 @@ impl Tia {
         // Apply reset strobes at the start of horizontal blanking (color_clock == 0).
         if self.color_clock == 0 {
             for i in 0..5 {
-                if self.reset_pending[i] {
+                if let Some(pos) = self.reset_pending[i].take() {
                     match i {
-                        0 => self.player_x[0] = 0,
-                        1 => self.player_x[1] = 0,
-                        2 => self.missile_x[0] = 0,
-                        3 => self.missile_x[1] = 0,
-                        _ => self.ball_x = 0,
+                        0 => self.player_x[0] = (pos as u16) % (VISIBLE_WIDTH as u16),
+                        1 => self.player_x[1] = (pos as u16) % (VISIBLE_WIDTH as u16),
+                        2 => self.missile_x[0] = if self.missile_locked[0] {
+                            // Locked to the player's center.
+                            self.player_x[0]
+                        } else {
+                            (pos as u16) % (VISIBLE_WIDTH as u16)
+                        },
+                        3 => self.missile_x[1] = if self.missile_locked[1] {
+                            // Locked to the player's center.
+                            self.player_x[1]
+                        } else {
+                            (pos as u16) % (VISIBLE_WIDTH as u16)
+                        },
+                        _ => self.ball_x = (pos as u16) % (VISIBLE_WIDTH as u16),
                     }
-                    self.reset_pending[i] = false;
                 }
             }
         }
@@ -464,13 +496,43 @@ impl Tia {
     // Sprite helpers
     // ------------------------------------------------------------------
 
-    /// Sprite width for a player/missile from NUSIZ bits 4-5 (0..3 => 1,2,4,8).
-    fn nusiz_width(nusiz: u8) -> usize {
+    /// Sprite width for a player from NUSIZ bits 0-2: one copy (values
+    /// 0-4) is 1 pixel wide, double (5) is 2, quad (7) is 4.
+    fn player_width(nusiz: u8) -> usize {
+        match nusiz & 0x07 {
+            5 => 2,
+            7 => 4,
+            _ => 1,
+        }
+    }
+
+    /// Sprite width for a missile from NUSIZ bits 4-5 (0..3 => 1,2,4,8).
+    fn missile_width(nusiz: u8) -> usize {
         match (nusiz >> 4) & 0x03 {
             0 => 1,
             1 => 2,
             2 => 4,
             _ => 8,
+        }
+    }
+
+    /// Horizontal position of missile i. When the missile is locked to its
+    /// player via RESMP0/RESMP1 bit 1, it always follows the player's
+    /// horizontal position.
+    fn missile_x_of(&self, i: u8) -> u16 {
+        if i > 1 {
+            return 0;
+        }
+        if i == 0 {
+            if self.missile_locked[0] {
+                return self.player_x[0];
+            }
+            self.missile_x[0]
+        } else {
+            if self.missile_locked[1] {
+                return self.player_x[1];
+            }
+            self.missile_x[1]
         }
     }
 
@@ -499,7 +561,7 @@ impl Tia {
                 let x0 = if i == 0 { self.player_x[0] } else { self.player_x[1] };
                 let y0 = if i == 0 { self.player_y[0] } else { self.player_y[1] };
                 let nusiz = if i == 0 { self.nusiz0 } else { self.nusiz1 };
-                let w = Self::nusiz_width(nusiz);
+                let w = Self::player_width(nusiz);
                 if x < x0 as usize || x >= x0 as usize + w || y < y0 as usize || y >= y0 as usize + Self::SPRITE_HEIGHT {
                     return None;
                 }
@@ -522,10 +584,10 @@ impl Tia {
                 if (i == 0 && !self.enam0) || (i == 1 && !self.enam1) {
                     return None;
                 }
-                let x0 = if i == 0 { self.missile_x[0] } else { self.missile_x[1] };
+                let x0 = self.missile_x_of(i);
                 let y0 = if i == 0 { self.missile_y[0] } else { self.missile_y[1] };
                 let nusiz = if i == 0 { self.nusiz0 } else { self.nusiz1 };
-                let w = Self::nusiz_width(nusiz);
+                let w = Self::missile_width(nusiz);
                 if x < x0 as usize || x >= x0 as usize + w || y < y0 as usize || y >= y0 as usize + Self::SPRITE_HEIGHT {
                     return None;
                 }
@@ -579,27 +641,23 @@ impl Tia {
             layers.push((prio, ntsc_to_argb(self.colupf)));
         }
 
-        // Players (priority 1/2) and missiles (priority 1/2); with CTRLPF.2 they
-        // drop below playfield/ball (priority 2/3).
+        // Players (priority 1/2) and missiles (priority 1/2); with CTRLPF.2
+        // they drop below playfield/ball (priority 2/3). Missiles share
+        // the priority of their associated player (P0/M0, P1/M1).
         for i in 0..2 {
+            let base = if self.ctrlpf & 0x04 != 0 { 2 } else { 1 };
+            let prio = (base + i) as u8;
+            let color = if i == 0 {
+                ntsc_to_argb(self.colup0)
+            } else {
+                ntsc_to_argb(self.colup1)
+            };
             if let Some(bit) = self.object_pixel(0, i as u8, x, y) {
                 if bit {
-                    let prio = if self.ctrlpf & 0x04 != 0 { 2 } else { 1 };
-                    let color = if i == 0 {
-                        ntsc_to_argb(self.colup0)
-                    } else {
-                        ntsc_to_argb(self.colup1)
-                    };
                     layers.push((prio, color));
                 }
             }
             if self.object_pixel(1, i as u8, x, y) == Some(true) {
-                let prio = if self.ctrlpf & 0x04 != 0 { 3 } else { 2 };
-                let color = if i == 0 {
-                    ntsc_to_argb(self.colup0)
-                } else {
-                    ntsc_to_argb(self.colup1)
-                };
                 layers.push((prio, color));
             }
         }
@@ -636,17 +694,17 @@ impl Tia {
                 let x = if i == 0 { self.player_x[0] } else { self.player_x[1] };
                 let y = if i == 0 { self.player_y[0] } else { self.player_y[1] };
                 let nusiz = if i == 0 { self.nusiz0 } else { self.nusiz1 };
-                let w = Self::nusiz_width(nusiz);
+                let w = Self::player_width(nusiz);
                 Some((x, y, w, Self::SPRITE_HEIGHT))
             }
             1 => {
                 if i > 1 {
                     return None;
                 }
-                let x = if i == 0 { self.missile_x[0] } else { self.missile_x[1] };
+                let x = self.missile_x_of(i);
                 let y = if i == 0 { self.missile_y[0] } else { self.missile_y[1] };
                 let nusiz = if i == 0 { self.nusiz0 } else { self.nusiz1 };
-                let w = Self::nusiz_width(nusiz);
+                let w = Self::missile_width(nusiz);
                 Some((x, y, w, Self::SPRITE_HEIGHT))
             }
             _ => {
@@ -769,4 +827,107 @@ pub fn ntsc_to_argb(color: u8) -> u32 {
         0xFF442800, 0xFF644818, 0xFF846830, 0xFFA08444, 0xFFB89C58, 0xFFD0B46C, 0xFFE8CC7C, 0xFFFCE08C,
     ];
     PALETTE[((color >> 1) & 0x7F) as usize]
+}
+
+#[cfg(test)]
+mod tia_tests {
+    use super::*;
+
+    /// Visible x -> playfield cell index (0..39); the right half repeats the
+    /// 20 left-half cells unless CTRLPF.0 (reflect) is set.
+    fn cell_index(t: &Tia, x: usize) -> usize {
+        let cell = x / 4;
+        if cell < 20 {
+            cell
+        } else if t.ctrlpf & 0x01 != 0 {
+            39 - cell
+        } else {
+            cell - 20
+        }
+    }
+
+    #[test]
+    fn playfield_bit_order_pf0_pf1_pf2() {
+        let mut t = Tia::new();
+        t.write(reg::PF0, 0x50); // bits 4,6 set -> cells 0 and 2
+        t.write(reg::PF1, 0xC3); // bits 7,6,1,0 set -> cells 4,5,10,11
+        t.write(reg::PF2, 0xA5); // bits 0,2,5,7 set -> cells 12,14,17,19
+        for x in 0..160 {
+            let cell = cell_index(&t, x);
+            let expected = matches!(
+                cell,
+                0 | 2 | 4 | 5 | 10 | 11 | 12 | 14 | 17 | 19
+            );
+            assert_eq!(t.playfield_bit(x), expected, "x={x} cell={cell}");
+        }
+    }
+
+    #[test]
+    fn playfield_reflect_mirrors_the_right_half() {
+        let mut t = Tia::new();
+        t.write(reg::PF0, 0xF0); // cells 0-3 set
+        t.write(reg::CTRLPF, 0x01); // CTRLPF bit 0: reflect
+        for x in 0..160 {
+            let cell = cell_index(&t, x);
+            let expected = matches!(cell, 0 | 1 | 2 | 3);
+            assert_eq!(t.playfield_bit(x), expected, "x={x} cell={cell}");
+        }
+    }
+
+    #[test]
+    fn missile_width_comes_from_nusiz_bits_4_5() {
+        let mut t = Tia::new();
+        t.write(reg::NUSIZ0, 0x10); // D5=1 -> width 2
+        t.write(reg::ENAM0, 0x02);
+        t.missile_x[0] = 10;
+        t.missile_y[0] = 0;
+        for x in 8..14 {
+            let expected = (10..12).contains(&x);
+            assert_eq!(t.object_pixel(1, 0, x, 0).is_some(), expected, "x={x}");
+        }
+    }
+
+    #[test]
+    fn player_width_comes_from_nusiz_bits_0_2() {
+        let mut t = Tia::new();
+        t.write(reg::NUSIZ0, 0x05); // double-sized player -> width 2
+        t.player_x[0] = 10;
+        t.player_y[0] = 0;
+        for x in 8..14 {
+            let expected = (10..12).contains(&x);
+            assert_eq!(t.object_pixel(0, 0, x, 0).is_some(), expected, "x={x}");
+        }
+        // Quad-sized player (NUSIZ0 = 0x07) -> width 4.
+        let mut t = Tia::new();
+        t.write(reg::NUSIZ0, 0x07);
+        t.player_x[0] = 10;
+        t.player_y[0] = 0;
+        for x in 8..14 {
+            let expected = (10..14).contains(&x);
+            assert_eq!(t.object_pixel(0, 0, x, 0).is_some(), expected, "x={x}");
+        }
+    }
+
+    #[test]
+    fn hmove_values_are_signed_4_bit() {
+        assert_eq!(Tia::signed_hmove(0x00), 0);
+        assert_eq!(Tia::signed_hmove(0x10), 1);
+        assert_eq!(Tia::signed_hmove(0x70), 7);
+        assert_eq!(Tia::signed_hmove(0x80), -8);
+        assert_eq!(Tia::signed_hmove(0xF0), -1);
+    }
+
+    #[test]
+    fn hmove_applies_motion_to_object_positions() {
+        let mut t = Tia::new();
+        t.write(reg::HMP0, 0x70); // +7
+        t.write(reg::HMOVE, 0x00);
+        assert_eq!(t.player_x[0], 7);
+        t.write(reg::HMP0, 0x80); // -8
+        t.write(reg::HMOVE, 0x00);
+        // 7 - 8 wraps to 159 modulo 160.
+        assert_eq!(t.player_x[0], 159);
+        t.write(reg::HMCLR, 0x00);
+        assert_eq!(t.hmp0, 0);
+    }
 }

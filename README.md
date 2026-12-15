@@ -25,7 +25,7 @@ scaled minifb window. Cartridge images are discovered at startup (and whenever
 you return to the menu) by recursively scanning the relative folder `ROM/ROMS`,
 including any subfolders, for `.bin`, `.a26` and `.rom` files. The list is
 sorted alphabetically. Long Atarimania / Rom Hunter collection filenames such
-as `Spielname (1980) (Atari) ~.bin` are cleaned up for the list, truncated, and
+as `Game Name (1980) (Atari) ~.bin` are cleaned up for the list, truncated, and
 the currently selected title gently scrolls horizontally when it still does not
 fit on the 160-pixel-wide screen.
 
@@ -37,7 +37,7 @@ closing the program:
 cargo run --release -- "ROM/ROMS/Adventure (1980) (Atari) ~.bin"
 ```
 
-The launcher also exposes `[ KONSOLE BEENDEN ]` as the last selectable entry
+The launcher also exposes `[ EXIT CONSOLE ]` as the last selectable entry
 (and `Esc` closes the console from the menu).
 
 Supported cartridge sizes are 2 KiB, 4 KiB, 8 KiB, 16 KiB and 32 KiB. 2 KiB
@@ -65,7 +65,7 @@ cargo test
 | Home / End | Jump to the first / last entry |
 | Enter or Space | Start the selected game |
 | Esc | Close the console from the menu |
-| Select `[ KONSOLE BEENDEN ]` + Enter | Close the console |
+| Select `[ EXIT CONSOLE ]` + Enter | Close the console |
 
 The footer shows the current page and the selected position within the total
 number of entries.

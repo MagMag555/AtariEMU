@@ -74,6 +74,8 @@ pub struct Menu {
     scroll_top: usize,
     marquee_start: Instant,
     next_repeat: Instant,
+    prev_up: bool,
+    prev_down: bool,
     status: Option<(String, Instant)>,
 }
 
@@ -85,6 +87,8 @@ impl Menu {
             scroll_top: 0,
             marquee_start: Instant::now(),
             next_repeat: Instant::now(),
+            prev_up: false,
+            prev_down: false,
             status: None,
         }
     }
@@ -106,7 +110,7 @@ impl Menu {
     }
 
     pub fn total_items(&self) -> usize {
-        self.roms.len() + 1 // the final row is "[ KONSOLE BEENDEN ]"
+        self.roms.len() + 1 // the final row is "[ EXIT CONSOLE ]"
     }
 
     pub fn selected_rom(&self) -> Option<&RomEntry> {
@@ -121,26 +125,31 @@ impl Menu {
         self.status = Some((message.to_string(), Instant::now() + Duration::from_secs(4)));
     }
 
-    /// Handle menu navigation. Fast scrolling starts after a short delay and
-    /// then repeats every 55 ms while an arrow key is held down.
+    /// Handle menu navigation. A fresh press moves exactly one entry;
+    /// holding a key auto-repeats after an initial delay.
     pub fn handle_input(&mut self, window: &Window) -> MenuAction {
         let now = Instant::now();
         let up_down = window.is_key_down(Key::Up);
         let down_down = window.is_key_down(Key::Down);
 
-        if window.is_key_pressed(Key::Up, KeyRepeat::No) {
+        // Edge-triggered: a newly pressed arrow moves one entry.
+        if up_down && !self.prev_up {
             self.move_selection(-1);
             self.next_repeat = now + Duration::from_millis(350);
-        } else if window.is_key_pressed(Key::Down, KeyRepeat::No) {
+        } else if down_down && !self.prev_down {
             self.move_selection(1);
             self.next_repeat = now + Duration::from_millis(350);
         } else if up_down && !down_down && now >= self.next_repeat {
+            // Auto-repeat while the key stays held (initial delay elapsed).
             self.move_selection(-1);
             self.next_repeat = now + Duration::from_millis(55);
         } else if down_down && !up_down && now >= self.next_repeat {
             self.move_selection(1);
             self.next_repeat = now + Duration::from_millis(55);
         }
+
+        self.prev_up = up_down;
+        self.prev_down = down_down;
 
         if !up_down && !down_down {
             self.next_repeat = now;
@@ -203,7 +212,7 @@ impl Menu {
         let pages = (total + VISIBLE_ROWS - 1) / VISIBLE_ROWS;
         let page = self.selected / VISIBLE_ROWS + 1;
         format!(
-            "SEITE {:03}/{:03}   {:04}/{:04}",
+            "PAGE {:03}/{:03}   {:04}/{:04}",
             page,
             pages,
             self.selected + 1,
@@ -284,8 +293,8 @@ impl Menu {
         );
 
         if self.roms.is_empty() {
-            let line1 = "KEINE ROMS GEFUNDEN";
-            let line2 = "ROM/ROMS ANLEGEN";
+            let line1 = "NO ROMS FOUND";
+            let line2 = "ROM/ROMS NOT FOUND";
             let w1 = font::text_width(line1, 1);
             let w2 = font::text_width(line2, 1);
             draw_text(
@@ -378,7 +387,7 @@ impl Menu {
                     buffer,
                     text_x,
                     text_y,
-                    "[ KONSOLE BEENDEN ]",
+                    "[ EXIT CONSOLE ]",
                     text_color,
                     1,
                     clip,
@@ -446,10 +455,7 @@ impl Menu {
         );
 
         let legend = [
-            "PFEILE  AUSWAHL",
-            "ENTER/SPACE  START",
-            "ESC  KONSOLE BEENDEN",
-            "IM SPIEL: ESC/F10 MENU",
+            "UP/DOWN: Select | ENTER: Play | ESC: Quit",
         ];
         for (i, line) in legend.iter().enumerate() {
             let w = font::text_width(line, 1);
