@@ -74,8 +74,6 @@ pub struct Menu {
     scroll_top: usize,
     marquee_start: Instant,
     next_repeat: Instant,
-    prev_up: bool,
-    prev_down: bool,
     status: Option<(String, Instant)>,
 }
 
@@ -87,8 +85,6 @@ impl Menu {
             scroll_top: 0,
             marquee_start: Instant::now(),
             next_repeat: Instant::now(),
-            prev_up: false,
-            prev_down: false,
             status: None,
         }
     }
@@ -129,30 +125,32 @@ impl Menu {
     /// holding a key auto-repeats after an initial delay.
     pub fn handle_input(&mut self, window: &Window) -> MenuAction {
         let now = Instant::now();
-        let up_down = window.is_key_down(Key::Up);
-        let down_down = window.is_key_down(Key::Down);
 
-        // Edge-triggered: a newly pressed arrow moves one entry.
-        if up_down && !self.prev_up {
+        // minifb latches a fresh press until update() clears it. Using
+        // is_key_pressed (rather than is_key_down + a manual edge flag) makes
+        // a quick tap impossible to miss and guarantees exactly one step per
+        // tap, even if update() runs more than once between calls here.
+        let fresh_up = window.is_key_pressed(Key::Up, KeyRepeat::No);
+        let fresh_down = window.is_key_pressed(Key::Down, KeyRepeat::No);
+
+        if fresh_up && !fresh_down {
             self.move_selection(-1);
             self.next_repeat = now + Duration::from_millis(350);
-        } else if down_down && !self.prev_down {
+        } else if fresh_down && !fresh_up {
             self.move_selection(1);
             self.next_repeat = now + Duration::from_millis(350);
-        } else if up_down && !down_down && now >= self.next_repeat {
-            // Auto-repeat while the key stays held (initial delay elapsed).
-            self.move_selection(-1);
-            self.next_repeat = now + Duration::from_millis(55);
-        } else if down_down && !up_down && now >= self.next_repeat {
-            self.move_selection(1);
-            self.next_repeat = now + Duration::from_millis(55);
-        }
-
-        self.prev_up = up_down;
-        self.prev_down = down_down;
-
-        if !up_down && !down_down {
-            self.next_repeat = now;
+        } else {
+            // Auto-repeat only when a key is held and no fresh press was
+            // consumed this frame, so a tap can never move two entries.
+            let up_down = window.is_key_down(Key::Up);
+            let down_down = window.is_key_down(Key::Down);
+            if (up_down || down_down) && now >= self.next_repeat {
+                self.move_selection(if up_down && !down_down { -1 } else { 1 });
+                self.next_repeat = now + Duration::from_millis(55);
+            }
+            if !up_down && !down_down {
+                self.next_repeat = now;
+            }
         }
 
         if window.is_key_pressed(Key::PageUp, KeyRepeat::No) {

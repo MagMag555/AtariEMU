@@ -248,14 +248,16 @@ impl<'a> Bus<'a> {
     }
 
     fn read_pia_io(&mut self, addr: u16) -> u8 {
-        match addr & 0xFF {
-            0x80 => *self.riot_swcha, // SWCHA (read)
-            0x81 => 0x00,             // SWACNT (DDR; hardwired input in this skeleton)
-            0x82 => *self.riot_swchb, // SWCHB (read)
-            0x83 => 0x00,             // SWBCNT (hardwired input)
-            0x84 => *self.riot_timer, // INTIM (current timer value)
-            0x85 => 0x00,             // INSTAT (undocumented; always 0 here)
-            0x94..=0x97 => {
+        // PIA/port/timer registers live at $0280-$029F and repeat at
+        // $02A0-$02FF; A9 and A5..A0 decode the register, other bits mirror.
+        match addr & 0x029F {
+            0x0280 => *self.riot_swcha, // SWCHA (read)
+            0x0281 => 0x00,             // SWACNT (DDR; hardwired input in this skeleton)
+            0x0282 => *self.riot_swchb, // SWCHB (read)
+            0x0283 => 0x00,             // SWBCNT (hardwired input)
+            0x0284 => *self.riot_timer, // INTIM (current timer value)
+            0x0285 => 0x00,             // INSTAT (undocumented; always 0 here)
+            0x0294..=0x0297 => {
                 // Timer interval registers are write-only here; read as 0.
                 0x00
             }
@@ -264,13 +266,14 @@ impl<'a> Bus<'a> {
     }
 
     fn write_pia_io(&mut self, addr: u16, val: u8) {
-        match addr & 0xFF {
-            0x80 => *self.riot_swcha = val, // SWCHA
-            0x82 => *self.riot_swchb = val, // SWCHB
-            0x94 => self.set_timer(val, 1),   // TIM1T
-            0x95 => self.set_timer(val, 8),   // TIM8T
-            0x96 => self.set_timer(val, 64),  // TIM64T
-            0x97 => self.set_timer(val, 1024),// T1024T
+        // Same $0280-$029F mirror as the read side.
+        match addr & 0x029F {
+            0x0280 => *self.riot_swcha = val, // SWCHA
+            0x0282 => *self.riot_swchb = val, // SWCHB
+            0x0294 => self.set_timer(val, 1),   // TIM1T
+            0x0295 => self.set_timer(val, 8),   // TIM8T
+            0x0296 => self.set_timer(val, 64),  // TIM64T
+            0x0297 => self.set_timer(val, 1024),// T1024T
             _ => {}
         }
     }

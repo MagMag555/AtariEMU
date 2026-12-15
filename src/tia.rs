@@ -154,6 +154,12 @@ pub struct Tia {
     // Frame readiness flag for the front-end
     pub frame_ready: bool,
 
+    // Whether a VSYNC pulse has been seen since the last 262-scanline wrap.
+    // A kernel that drives VSYNC owns the frame boundary; the wrap is only a
+    // fallback for code that never strobes VSYNC. This prevents two
+    // frame-ready signals for the same frame.
+    vsync_seen: bool,
+
     // Reset strobes (apply at the next horizontal blank).
     // Each entry holds the reset position written to the RESP/RESM/RESBL
     // register (0=P0, 1=P1, 2=M0, 3=M1, 4=BL).
@@ -215,6 +221,7 @@ impl Tia {
             inpt4: 0x80,
             inpt5: 0x80,
             frame_ready: false,
+            vsync_seen: false,
             reset_pending: [None; 5],
             missile_locked: [false; 2],
         }
@@ -263,6 +270,7 @@ impl Tia {
         self.clear_collisions();
         self.reset_pending = [None; 5];
         self.missile_locked = [false; 2];
+        self.vsync_seen = false;
     }
 
     /// Write a TIA register (addr is masked to low 6 bits by caller/bus).
@@ -270,13 +278,21 @@ impl Tia {
         let reg = addr & 0x3F;
         match reg {
             reg::VSYNC => {
-                // VSYNC is latched for the benefit of programs that observe it,
-                // but it is deliberately not a frame boundary. A single frame is
-                // defined by the exact 262-scanline wrap in tick(), so every
-                // presented frame is precisely 228 * 262 color clocks (59.94 Hz).
-                // Using the VSYNC falling edge as well produced two boundaries
-                // per frame (one after ~3 scanlines, one at scanline 262).
-                self.vsync = val & 0x02 != 0;
+                let on = val & 0x02 != 0;
+                // The 2600 kernel strobes VSYNC to restart the vertical beam at
+                // the top of the screen. Without this reset the game's visible
+                // drawing lands in the wrong scanlines and VBLANK ends up
+                // covering the whole picture (solid background, no graphics).
+                // A rising edge is the real frame boundary; the 262-scanline
+                // wrap in tick() remains a fallback for non-VSYNC code.
+                if on && !self.vsync {
+                    self.scanline = 0;
+                    self.color_clock = 0;
+                    self.wsync = false;
+                    self.vsync_seen = true;
+                    self.frame_ready = true;
+                }
+                self.vsync = on;
             }
             reg::VBLANK => {
                 self.vblank = val & 0x02 != 0;
@@ -459,7 +475,12 @@ impl Tia {
             if self.scanline >= SCANLINES_PER_FRAME {
                 self.scanline = 0;
                 self.frame = self.frame.wrapping_add(1);
-                self.frame_ready = true;
+                // A VSYNC-driven kernel already announced this frame. Only
+                // synthesize a boundary when no VSYNC pulse was seen.
+                if !self.vsync_seen {
+                    self.frame_ready = true;
+                }
+                self.vsync_seen = false;
             }
         }
     }

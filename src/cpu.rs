@@ -12,6 +12,9 @@ pub struct Cpu6507 {
     pub status: u8,
     pub cycles: u64,
     pub halted: bool,
+    /// Tracks which unknown opcodes have already produced a diagnostic, so a
+    /// game using an exotic illegal opcode does not flood stderr every frame.
+    warned_opcodes: [bool; 256],
 }
 
 pub const FLAG_C: u8 = 0x01; // Carry
@@ -51,6 +54,7 @@ impl Cpu6507 {
             status: FLAG_U | FLAG_I,
             cycles: 0,
             halted: false,
+            warned_opcodes: [false; 256],
         }
     }
 
@@ -323,6 +327,122 @@ impl Cpu6507 {
         r
     }
 
+    // ------------------------------------------------------------------
+    // Undocumented NMOS 6502 opcodes used extensively by Atari 2600
+    // cartridges (LAX, SAX, DCP, ISB, SLO, RLA, SRE, RRA, ANC, ASR,
+    // ARR, SBX). Halting on these froze the kernel before any graphics
+    // were emitted, leaving only a solid background on screen.
+    // ------------------------------------------------------------------
+
+    /// LAX: load the same value into A and X at once.
+    #[inline]
+    fn lax(&mut self, val: u8) {
+        self.a = val;
+        self.x = val;
+        self.set_zn(val);
+    }
+
+    /// SAX (AXS): store the bitwise AND of A and X.
+    #[inline]
+    fn sax(&mut self, bus: &mut Bus, addr: u16) {
+        self.write_u8(bus, addr, self.a & self.x);
+    }
+
+    /// DCP (DCM): decrement memory, then compare it with A.
+    #[inline]
+    fn dcp(&mut self, bus: &mut Bus, addr: u16) {
+        let v = self.read_u8(bus, addr).wrapping_sub(1);
+        self.write_u8(bus, addr, v);
+        self.cmp_reg(self.a, v);
+    }
+
+    /// ISB (ISC): increment memory, then subtract it from A with borrow.
+    #[inline]
+    fn isb(&mut self, bus: &mut Bus, addr: u16) {
+        let v = self.read_u8(bus, addr).wrapping_add(1);
+        self.write_u8(bus, addr, v);
+        self.sbc(v);
+    }
+
+    /// SLO: shift memory left, then OR the result into A.
+    #[inline]
+    fn slo(&mut self, bus: &mut Bus, addr: u16) {
+        let orig = self.read_u8(bus, addr);
+        let v = self.asl(orig);
+        self.write_u8(bus, addr, v);
+        self.a |= v;
+        self.set_zn(self.a);
+    }
+
+    /// RLA: rotate memory left, then AND the result into A.
+    #[inline]
+    fn rla(&mut self, bus: &mut Bus, addr: u16) {
+        let orig = self.read_u8(bus, addr);
+        let v = self.rol(orig);
+        self.write_u8(bus, addr, v);
+        self.a &= v;
+        self.set_zn(self.a);
+    }
+
+    /// SRE: shift memory right, then EOR the result into A.
+    #[inline]
+    fn sre(&mut self, bus: &mut Bus, addr: u16) {
+        let orig = self.read_u8(bus, addr);
+        let v = self.lsr(orig);
+        self.write_u8(bus, addr, v);
+        self.a ^= v;
+        self.set_zn(self.a);
+    }
+
+    /// RRA: rotate memory right, then add the result to A with carry.
+    #[inline]
+    fn rra(&mut self, bus: &mut Bus, addr: u16) {
+        let orig = self.read_u8(bus, addr);
+        let v = self.ror(orig);
+        self.write_u8(bus, addr, v);
+        self.adc(v);
+    }
+
+    /// ANC: AND immediate, then copy bit 7 of the result into Carry.
+    #[inline]
+    fn anc(&mut self, val: u8) {
+        self.a &= val;
+        self.set_zn(self.a);
+        self.set_flag(FLAG_C, self.a & 0x80 != 0);
+    }
+
+    /// ASR: AND immediate, then shift A right.
+    #[inline]
+    fn asr(&mut self, val: u8) {
+        self.a &= val;
+        self.a = self.lsr(self.a);
+    }
+
+    /// ARR: AND immediate, then a special ROR used by decrypting code.
+    #[inline]
+    fn arr(&mut self, val: u8) {
+        let t = self.a & val;
+        let carry_in = if self.get_flag(FLAG_C) { 0x80 } else { 0 };
+        self.a = (t >> 1) | carry_in;
+        self.set_zn(self.a);
+        self.set_flag(FLAG_C, t & 0x40 != 0);
+        self.set_flag(FLAG_V, (t & 0x40) != ((t & 0x20) << 1));
+    }
+
+    /// SBX (AXS): X = (A & X) - immediate, with CMP-style flags.
+    #[inline]
+    fn sbx(&mut self, val: u8) {
+        let base = self.a & self.x;
+        let result = base.wrapping_sub(val);
+        self.set_flag(FLAG_C, base >= val);
+        self.x = result;
+        self.set_zn(result);
+        let b = base as u16;
+        let m = val as u16;
+        let r = result as u16;
+        self.set_flag(FLAG_V, ((!(b ^ m)) & (b ^ r) & 0x80) != 0);
+    }
+
     /// Core opcode dispatch. Returns CPU cycles.
     fn execute(&mut self, opcode: u8, bus: &mut Bus) -> u8 {
         match opcode {
@@ -538,15 +658,109 @@ impl Cpu6507 {
             0xD8 => { self.set_flag(FLAG_D, false); 2 } // CLD
             0xF8 => { self.set_flag(FLAG_D, true); 2 }  // SED
 
+            // --------------------------------------------------------------
+            // Undocumented opcodes. Without these the CPU halted as soon as
+            // a kernel used one, freezing TIA registers mid-frame.
+            // --------------------------------------------------------------
+
+            // LAX
+            0xA7 => { let (a, _) = self.addr(bus, AddressingMode::ZeroPage); let v = self.read_u8(bus, a); self.lax(v); 3 }
+            0xB7 => { let (a, _) = self.addr(bus, AddressingMode::ZeroPageY); let v = self.read_u8(bus, a); self.lax(v); 4 }
+            0xAF => { let (a, _) = self.addr(bus, AddressingMode::Absolute); let v = self.read_u8(bus, a); self.lax(v); 4 }
+            0xBF => { let (a, p) = self.addr(bus, AddressingMode::AbsoluteY); let v = self.read_u8(bus, a); self.lax(v); 4 + p }
+            0xA3 => { let (a, _) = self.addr(bus, AddressingMode::IndexedIndirectX); let v = self.read_u8(bus, a); self.lax(v); 6 }
+            0xB3 => { let (a, p) = self.addr(bus, AddressingMode::IndirectIndexedY); let v = self.read_u8(bus, a); self.lax(v); 5 + p }
+
+            // SAX
+            0x87 => { let (a, _) = self.addr(bus, AddressingMode::ZeroPage); self.sax(bus, a); 3 }
+            0x97 => { let (a, _) = self.addr(bus, AddressingMode::ZeroPageY); self.sax(bus, a); 4 }
+            0x8F => { let (a, _) = self.addr(bus, AddressingMode::Absolute); self.sax(bus, a); 4 }
+            0x83 => { let (a, _) = self.addr(bus, AddressingMode::IndexedIndirectX); self.sax(bus, a); 6 }
+
+            // DCP (DEC + CMP)
+            0xC7 => { let (a, _) = self.addr(bus, AddressingMode::ZeroPage); self.dcp(bus, a); 5 }
+            0xD7 => { let (a, _) = self.addr(bus, AddressingMode::ZeroPageX); self.dcp(bus, a); 6 }
+            0xCF => { let (a, _) = self.addr(bus, AddressingMode::Absolute); self.dcp(bus, a); 6 }
+            0xDF => { let (a, p) = self.addr(bus, AddressingMode::AbsoluteX); self.dcp(bus, a); 6 + p }
+            0xDB => { let (a, p) = self.addr(bus, AddressingMode::AbsoluteY); self.dcp(bus, a); 6 + p }
+            0xC3 => { let (a, _) = self.addr(bus, AddressingMode::IndexedIndirectX); self.dcp(bus, a); 8 }
+            0xD3 => { let (a, _) = self.addr(bus, AddressingMode::IndirectIndexedY); self.dcp(bus, a); 8 }
+
+            // ISB (INC + SBC)
+            0xE7 => { let (a, _) = self.addr(bus, AddressingMode::ZeroPage); self.isb(bus, a); 5 }
+            0xF7 => { let (a, _) = self.addr(bus, AddressingMode::ZeroPageX); self.isb(bus, a); 6 }
+            0xEF => { let (a, _) = self.addr(bus, AddressingMode::Absolute); self.isb(bus, a); 6 }
+            0xFF => { let (a, p) = self.addr(bus, AddressingMode::AbsoluteX); self.isb(bus, a); 6 + p }
+            0xFB => { let (a, p) = self.addr(bus, AddressingMode::AbsoluteY); self.isb(bus, a); 6 + p }
+            0xE3 => { let (a, _) = self.addr(bus, AddressingMode::IndexedIndirectX); self.isb(bus, a); 8 }
+            0xF3 => { let (a, _) = self.addr(bus, AddressingMode::IndirectIndexedY); self.isb(bus, a); 8 }
+
+            // SLO (ASL + ORA)
+            0x07 => { let (a, _) = self.addr(bus, AddressingMode::ZeroPage); self.slo(bus, a); 5 }
+            0x17 => { let (a, _) = self.addr(bus, AddressingMode::ZeroPageX); self.slo(bus, a); 6 }
+            0x0F => { let (a, _) = self.addr(bus, AddressingMode::Absolute); self.slo(bus, a); 6 }
+            0x1F => { let (a, p) = self.addr(bus, AddressingMode::AbsoluteX); self.slo(bus, a); 6 + p }
+            0x1B => { let (a, p) = self.addr(bus, AddressingMode::AbsoluteY); self.slo(bus, a); 6 + p }
+            0x03 => { let (a, _) = self.addr(bus, AddressingMode::IndexedIndirectX); self.slo(bus, a); 8 }
+            0x13 => { let (a, _) = self.addr(bus, AddressingMode::IndirectIndexedY); self.slo(bus, a); 8 }
+
+            // RLA (ROL + AND)
+            0x27 => { let (a, _) = self.addr(bus, AddressingMode::ZeroPage); self.rla(bus, a); 5 }
+            0x37 => { let (a, _) = self.addr(bus, AddressingMode::ZeroPageX); self.rla(bus, a); 6 }
+            0x2F => { let (a, _) = self.addr(bus, AddressingMode::Absolute); self.rla(bus, a); 6 }
+            0x3F => { let (a, p) = self.addr(bus, AddressingMode::AbsoluteX); self.rla(bus, a); 6 + p }
+            0x3B => { let (a, p) = self.addr(bus, AddressingMode::AbsoluteY); self.rla(bus, a); 6 + p }
+            0x23 => { let (a, _) = self.addr(bus, AddressingMode::IndexedIndirectX); self.rla(bus, a); 8 }
+            0x33 => { let (a, _) = self.addr(bus, AddressingMode::IndirectIndexedY); self.rla(bus, a); 8 }
+
+            // SRE (LSR + EOR)
+            0x47 => { let (a, _) = self.addr(bus, AddressingMode::ZeroPage); self.sre(bus, a); 5 }
+            0x57 => { let (a, _) = self.addr(bus, AddressingMode::ZeroPageX); self.sre(bus, a); 6 }
+            0x4F => { let (a, _) = self.addr(bus, AddressingMode::Absolute); self.sre(bus, a); 6 }
+            0x5F => { let (a, p) = self.addr(bus, AddressingMode::AbsoluteX); self.sre(bus, a); 6 + p }
+            0x5B => { let (a, p) = self.addr(bus, AddressingMode::AbsoluteY); self.sre(bus, a); 6 + p }
+            0x43 => { let (a, _) = self.addr(bus, AddressingMode::IndexedIndirectX); self.sre(bus, a); 8 }
+            0x53 => { let (a, _) = self.addr(bus, AddressingMode::IndirectIndexedY); self.sre(bus, a); 8 }
+
+            // RRA (ROR + ADC)
+            0x67 => { let (a, _) = self.addr(bus, AddressingMode::ZeroPage); self.rra(bus, a); 5 }
+            0x77 => { let (a, _) = self.addr(bus, AddressingMode::ZeroPageX); self.rra(bus, a); 6 }
+            0x6F => { let (a, _) = self.addr(bus, AddressingMode::Absolute); self.rra(bus, a); 6 }
+            0x7F => { let (a, p) = self.addr(bus, AddressingMode::AbsoluteX); self.rra(bus, a); 6 + p }
+            0x7B => { let (a, p) = self.addr(bus, AddressingMode::AbsoluteY); self.rra(bus, a); 6 + p }
+            0x63 => { let (a, _) = self.addr(bus, AddressingMode::IndexedIndirectX); self.rra(bus, a); 8 }
+            0x73 => { let (a, _) = self.addr(bus, AddressingMode::IndirectIndexedY); self.rra(bus, a); 8 }
+
+            // ANC / ASR / ARR / SBX (immediate)
+            0x0B | 0x2B => { let v = self.fetch_u8(bus); self.anc(v); 2 }
+            0x4B => { let v = self.fetch_u8(bus); self.asr(v); 2 }
+            0x6B => { let v = self.fetch_u8(bus); self.arr(v); 2 }
+            0xCB => { let v = self.fetch_u8(bus); self.sbx(v); 2 }
+
+            // DOP: undocumented NOPs with 1 or 2 operand bytes. Skipping the
+            // operands is essential; treating them as 1-byte NOPs desynced PC.
+            0x1A | 0x3A | 0x5A | 0x7A | 0xDA | 0xFA => 2,
+            0x04 | 0x44 | 0x64 => { let _ = self.addr(bus, AddressingMode::ZeroPage); 3 }
+            0x14 | 0x34 | 0x54 | 0x74 | 0xD4 | 0xF4 => { let _ = self.addr(bus, AddressingMode::ZeroPageX); 4 }
+
+            // TOP: undocumented absolute NOPs (3 bytes, optional page cross).
+            0x1C | 0x3C | 0x5C | 0xDC | 0xFC => { let _ = self.addr(bus, AddressingMode::Absolute); 4 }
+            0x7C => { let (_, p) = self.addr(bus, AddressingMode::AbsoluteX); 4 + p }
+
             _ => {
-                // Unknown/undocumented opcode: halt with diagnostic so Stage 2 can extend.
-                eprintln!(
-                    "CPU halted: unsupported opcode 0x{:02X} at PC 0x{:04X}",
-                    opcode,
-                    self.pc.wrapping_sub(1) & 0x1FFF
-                );
-                self.halted = true;
-                1
+                // Unknown/undocumented opcode. Never halt the machine: a
+                // frozen CPU leaves TIA registers stuck and the frame shows
+                // nothing but a flat background. Treat it as a one-byte NOP
+                // so PC always advances, and warn once per distinct opcode.
+                if !self.warned_opcodes[opcode as usize] {
+                    self.warned_opcodes[opcode as usize] = true;
+                    eprintln!(
+                        "CPU: unimplemented opcode 0x{:02X} at PC 0x{:04X} (treated as NOP)",
+                        opcode,
+                        self.pc.wrapping_sub(1) & 0x1FFF
+                    );
+                }
+                2
             }
         }
     }
